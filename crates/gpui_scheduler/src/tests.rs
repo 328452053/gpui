@@ -654,6 +654,20 @@ fn zero_duration_timers_are_ready_without_scheduling() {
 }
 
 #[test]
+fn delays_too_long_for_the_clock_do_not_panic() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let scheduler = runtime.driver().clone();
+    let never = scheduler.background().timer(Duration::MAX);
+    scheduler.advance_clock(Duration::from_secs(60 * 60));
+    assert_eq!(never.now_or_never(), None);
+
+    let result = scheduler
+        .foreground()
+        .block_with_timeout(Duration::MAX, async { 42 });
+    assert_eq!(result.ok(), Some(42));
+}
+
+#[test]
 fn test_timer_ordering() {
     TestRuntime::many(1, async |scheduler| {
         let background = scheduler.background();

@@ -124,7 +124,8 @@ impl LocalExecutor {
             };
             let mut wrapper = std::pin::pin!(wrapper);
 
-            self.session.block(wrapper.as_mut(), Some(timeout));
+            self.session
+                .block(wrapper.as_mut(), Some(timeout.min(crate::MAX_DELAY)));
         }
 
         match output.take() {

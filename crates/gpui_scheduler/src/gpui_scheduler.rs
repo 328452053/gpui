@@ -245,6 +245,10 @@ pub struct DedicatedOptions {
     pub priority: ThreadPriority,
 }
 
+/// The longest delay passed to a [`Scheduler`], about 30 years. `Duration::MAX` stands for "never",
+/// but it overflows an [`Instant`] and the nanosecond counts some platforms take.
+pub(crate) const MAX_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 /// A delay registered when the timer is created, not when it is first polled.
 pub struct Timer(Option<oneshot::Receiver<()>>);
 
@@ -254,7 +258,7 @@ impl Timer {
         if duration.is_zero() {
             return Self(None);
         }
-        scheduler.timer(duration)
+        scheduler.timer(duration.min(MAX_DELAY))
     }
 
     /// Creates a timer that completes when the sender signals or is dropped.

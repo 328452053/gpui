@@ -478,6 +478,8 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use futures::FutureExt as _;
+
     use super::*;
 
     #[test]
@@ -528,6 +530,23 @@ mod tests {
         dispatcher.cancel_pending_timers();
         dispatcher.run_until_idle(&session);
         assert!(dispatcher.is_idle(&session));
+    }
+
+    #[test]
+    fn delays_too_long_for_the_clock_do_not_panic() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
+        let background = foreground.background_executor();
+
+        let never = background.timer(Duration::MAX);
+        let soon = background.timer(Duration::from_millis(10));
+        assert!(
+            foreground.block_with_timeout(Duration::MAX, soon).is_ok(),
+            "the block should end when the short timer completes"
+        );
+        assert!(never.now_or_never().is_none());
+        assert_eq!(dispatcher.cancel_pending_timers(), 1);
     }
 
     #[test]
