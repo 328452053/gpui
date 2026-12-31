@@ -1,8 +1,9 @@
 //! Properties of the scene catalog's rendering that hold on every platform without a reference
 //! image: rendering is repeatable, translating a scene translates its pixels, cached views paint
 //! like uncached ones, filling the sprite atlas doesn't change what is drawn after it, frames
-//! don't need a forced redraw, a window changed while open looks like one opened that way, and
-//! styles triggered by input look like the same styles applied directly.
+//! don't need a forced redraw, a window changed while open looks like one opened that way, styles
+//! triggered by input look like the same styles applied directly, and small quads keep their
+//! borders, interiors and rounded corners.
 //!
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
@@ -28,6 +29,115 @@ const VARIANT: Variant = Variant {
     scale: ScaleFactor(1.5),
     backdrop: Backdrop::Light,
 };
+
+#[test]
+fn small_quads_preserve_borders_and_interiors() -> Result<()> {
+    use gpui::{
+        AppContext, BorderStyle, Bounds, Context, Edges, IntoElement, Render, Styled, Window, blue,
+        canvas, fill, linear_color_stop, linear_gradient, quad, red, size,
+    };
+
+    struct SmallQuads;
+
+    impl Render for SmallQuads {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |_, _, _| (),
+                |_, _, window, _| {
+                    // Content for the last quad's border to surround.
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(61.), px(1.)), size(px(8.), px(8.))),
+                        red(),
+                    ));
+                    let mut paint = |x, radius, left, background| {
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(x), px(0.)), size(px(10.), px(10.))),
+                            px(radius),
+                            background,
+                            Edges {
+                                left: px(left),
+                                ..Edges::all(px(1.))
+                            },
+                            blue(),
+                            BorderStyle::Solid,
+                        ));
+                    };
+                    paint(0., 0., 5., red().into());
+                    paint(12., 0., 7., red().into());
+                    let gradient = linear_gradient(
+                        90.,
+                        linear_color_stop(red(), 0.),
+                        linear_color_stop(red(), 1.),
+                    );
+                    paint(24., 0., 1., gradient.opacity(0.));
+                    paint(36., 4., 1., red().into());
+                    // Elements paint their border over their content, as a quad whose
+                    // background is the border color made transparent.
+                    paint(48., 0., 1., blue().opacity(0.).into());
+                    paint(60., 4., 1., blue().opacity(0.).into());
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let scene = SceneSpec::new(
+        "small_quads",
+        "Small quads preserve asymmetric borders, transparent interiors and rounded corners.",
+        size(px(70.), px(10.)),
+        |_, _, cx| cx.new(|_| SmallQuads).into(),
+    );
+    let mut renderer = SceneRenderer::new()?;
+    let border = image::Rgba([0, 0, 255, 255]);
+    let fill = image::Rgba([255, 0, 0, 255]);
+    for scale in [1, 2] {
+        let variant = Variant {
+            scale: ScaleFactor(scale as f32),
+            backdrop: Backdrop::Light,
+        };
+        let frames = renderer.render(&scene, variant)?;
+        let pixel = |x, y| *frames[0].image.get_pixel(x, y);
+        let middle = 5 * scale;
+        let backdrop = pixel(10 * scale, middle);
+
+        for (x, width) in [(0, 5), (12, 7)] {
+            let edge = (x + width) * scale;
+            assert_eq!(
+                pixel(edge - 1, middle),
+                border,
+                "{width}px border at {scale}x"
+            );
+            assert_eq!(pixel(edge, middle), fill, "{width}px border at {scale}x");
+        }
+        assert_eq!(pixel(24 * scale, middle), border);
+        // Gradient dithering can change a channel by just one at some positions.
+        for y in scale..9 * scale {
+            for x in 25 * scale..33 * scale {
+                assert_eq!(pixel(x, y), backdrop, "gradient at ({x}, {y}) at {scale}x");
+            }
+        }
+        for x in [36 * scale, 46 * scale - 1] {
+            for y in [0, 10 * scale - 1] {
+                assert_eq!(pixel(x, y), backdrop, "corner at ({x}, {y}) at {scale}x");
+            }
+            assert_eq!(pixel(x, middle), border);
+        }
+        assert_eq!(pixel(41 * scale, middle), fill);
+
+        for (x, interior) in [(48, backdrop), (60, fill)] {
+            for edge in [x * scale, (x + 10) * scale - 1] {
+                assert_eq!(pixel(edge, middle), border, "hollow border at {scale}x");
+            }
+            // These rows are clear of the rounded corners.
+            for y in 4 * scale..6 * scale {
+                for x in (x + 1) * scale..(x + 9) * scale {
+                    assert_eq!(pixel(x, y), interior, "interior at ({x}, {y}) at {scale}x");
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn rendering_a_scene_twice_gives_identical_images() -> Result<()> {

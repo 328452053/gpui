@@ -5332,6 +5332,34 @@ impl Window {
             return;
         }
 
+        // Splitting adds up to four primitives. It avoids shading the interior
+        // as a shaped quad, or the entire quad when the strips are plain too.
+        // Estimate that saving in square device pixels.
+        const MIN_SPLIT_AREA: f32 = 1024.;
+        let saved = if plain_border {
+            outer_bounds.size
+        } else {
+            inner_bounds.size
+        };
+        // A transparent gradient can still contribute alpha through dithering.
+        // Leave its interior unpainted just as the split path does.
+        let can_shade_interior = has_background || quad.background.as_solid().is_some();
+
+        // The shader selects the border width by half. A border may reach
+        // the center but must not cross it. Include all four edges here
+        // because Bounds::contains excludes the right and bottom edges.
+        let center = outer_bounds.center();
+        if saved.width.0 * saved.height.0 < MIN_SPLIT_AREA
+            && can_shade_interior
+            && inner_bounds.left() <= center.x
+            && center.x <= inner_bounds.right()
+            && inner_bounds.top() <= center.y
+            && center.y <= inner_bounds.bottom()
+        {
+            self.rendered_frame.insert_primitive(quad);
+            return;
+        }
+
         if has_background {
             self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
@@ -11864,6 +11892,99 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_quads_split_by_interior_and_border_width(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let device = |value: f32| px(value / scale);
+            let mut painted = |width: f32, height: f32, radius: f32, border: [f32; 4], fill| {
+                let [top, right, bottom, left] = border.map(device);
+                window.clear_painted_scene();
+                window.paint_quad(crate::quad(
+                    Bounds::new(Point::default(), size(device(width), device(height))),
+                    device(radius),
+                    fill,
+                    crate::Edges {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    },
+                    crate::blue(),
+                    crate::BorderStyle::Solid,
+                ));
+                window.flatten_painted_scene().quads.clone()
+            };
+            let filled = crate::Background::from(crate::red());
+            let hollow = crate::Background::from(crate::transparent_black());
+
+            // Small interiors with room for the center can stay whole.
+            for (width, height, radius, border, fill) in [
+                (8., 8., 3., [1.; 4], filled),
+                (24., 24., 12., [0.; 4], filled),
+                (24., 24., 3., [1., 2., 3., 0.], filled),
+                (24., 24., 3., [1.; 4], hollow),
+                (60., 12., 6., [1.; 4], filled),
+            ] {
+                let quads = painted(width, height, radius, border, fill);
+                assert_eq!(quads.len(), 1, "scale={scale}, {width}x{height}");
+                assert_eq!(quads[0].background, fill);
+                assert_eq!(quads[0].border_widths.top, ScaledPixels(border[0]));
+            }
+
+            // Touching the center has the same result from every direction.
+            for border in [
+                [5., 1., 1., 1.],
+                [1., 5., 1., 1.],
+                [1., 1., 5., 1.],
+                [1., 1., 1., 5.],
+            ] {
+                for fill in [filled, hollow] {
+                    let quads = painted(10., 10., 0., border, fill);
+                    assert_eq!(quads.len(), 1, "scale={scale}, {border:?}");
+                }
+            }
+
+            // A transparent gradient must not shade the hole in a border.
+            let gradient = crate::linear_gradient(
+                90.,
+                crate::linear_color_stop(crate::red(), 0.),
+                crate::linear_color_stop(crate::red(), 1.),
+            )
+            .opacity(0.);
+            assert_eq!(painted(10., 10., 0., [1.; 4], gradient).len(), 4);
+
+            // For plain strips the whole area counts, even with a tiny hole.
+            assert_eq!(painted(31., 31., 0., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(32., 32., 0., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 0., [31.; 4], hollow).len(), 4);
+
+            // Straddle the same threshold with the benchmark's rounded markers.
+            assert_eq!(painted(37., 37., 3., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(38., 38., 3., [1.; 4], filled).len(), 5);
+
+            // Large quads emit four strips. Only filled ones add an interior.
+            assert_eq!(painted(64., 64., 3., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 3., [1.; 4], hollow).len(), 4);
+
+            // A border crossing the center still needs separate strips.
+            for border in [
+                [7., 1., 1., 1.],
+                [1., 7., 1., 1.],
+                [1., 1., 7., 1.],
+                [1., 1., 1., 7.],
+            ] {
+                assert_eq!(painted(10., 10., 0., border, filled).len(), 5, "{border:?}");
+                assert_eq!(painted(10., 10., 0., border, hollow).len(), 4, "{border:?}");
+            }
+
+            // Borders that leave no interior still fill the quad with their color.
+            let quads = painted(24., 4., 0., [1., 0., 4., 0.], filled);
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].background, crate::blue().into());
         });
     }
 
