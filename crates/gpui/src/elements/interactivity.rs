@@ -429,12 +429,16 @@ impl Interactivity {
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
     ///
+    /// Keyboard input suppresses hover until the pointer moves, but doesn't suppress this callback.
+    ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                     }
                 },
@@ -4547,6 +4551,78 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false, true, false]);
+    }
+
+    #[gpui::test]
+    fn on_pinch_fires_after_keyboard_input_and_respects_occlusion(cx: &mut TestAppContext) {
+        struct PinchView {
+            deltas: Rc<RefCell<Vec<f32>>>,
+        }
+
+        impl Render for PinchView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let deltas = self.deltas.clone();
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .on_pinch(move |event, _, _| {
+                        deltas.borrow_mut().push(event.delta);
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top_0()
+                            .size(px(50.))
+                            .occlude(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(50.))
+                            .size(px(50.))
+                            .block_mouse_except_scroll(),
+                    )
+            }
+        }
+
+        let deltas = Rc::new(RefCell::new(Vec::new()));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let deltas = deltas.clone();
+            move |_, _| PinchView { deltas }
+        }));
+
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx);
+        })
+        .unwrap();
+
+        // Switch input modality to keyboard before pinching without moving the mouse.
+        key_down(cx, window, "a");
+
+        let pinch_at = |position: Point<Pixels>, delta: f32| {
+            PinchEvent {
+                position,
+                delta,
+                modifiers: Modifiers::default(),
+                phase: TouchPhase::Moved,
+            }
+            .to_platform_input()
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(pinch_at(point(px(20.), px(20.)), 0.25), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(20.)), 0.5), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(75.)), 0.75), cx);
+        })
+        .unwrap();
+
+        assert_eq!(*deltas.borrow(), [0.25]);
     }
 
     #[gpui::test]
