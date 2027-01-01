@@ -587,8 +587,9 @@ impl Platform for WindowsPlatform {
         if self.inner.shutting_down.get() {
             return;
         }
+        let inner = self.inner.clone();
         self.foreground_executor()
-            .spawn(async { unsafe { PostQuitMessage(0) } })
+            .spawn(async move { inner.foreground.post_quit() })
             .detach();
     }
 
@@ -661,6 +662,7 @@ impl Platform for WindowsPlatform {
             log::error!("failed to restart: PowerShell is unavailable");
             return;
         };
+        let inner = self.inner.clone();
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
@@ -679,7 +681,7 @@ impl Platform for WindowsPlatform {
                 let restart_process = command.spawn();
 
                 match restart_process {
-                    Ok(_) => unsafe { PostQuitMessage(0) },
+                    Ok(_) => inner.foreground.post_quit(),
                     Err(e) => log::error!("failed to spawn restart script: {:?}", e),
                 }
             })
@@ -1421,13 +1423,14 @@ impl WindowsPlatformInner {
         // Shutdown couldn't run synchronously, since the AppCell is already borrowed.
         // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
         // we may get to gracefully shut down the app before we're terminated by the OS.
-        unsafe { PostQuitMessage(0) };
+        self.foreground.post_quit();
         Some(0)
     }
 
     fn dispatch_next_message(&self) -> bool {
         self.foreground
             .recover_lost_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
+        self.foreground.repeat_quit();
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -1456,6 +1459,7 @@ impl WindowsPlatformInner {
                 callback();
             },
         );
+        self.foreground.resume_after_quit();
 
         // A native dialog can synchronously message its owner while cancelling.
         // Keep servicing those messages until the foreground tasks destroy their HWNDs.
@@ -2138,6 +2142,58 @@ mod tests {
         Ok(())
     }
 
+    /// A native modal loop has to post `WM_QUIT` again when it ends, but not all of them do.
+    #[test]
+    fn quit_survives_a_native_loop_that_swallows_it() -> anyhow::Result<()> {
+        use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_NULL, WM_QUIT,
+            },
+        };
+
+        let take_quit = || {
+            let mut msg = MSG::default();
+            // SAFETY: Only removes messages of this test's own thread.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        platform
+            .foreground_executor
+            .spawn(poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            }))
+            .detach();
+        gpui::Platform::quit(&platform);
+        let quit_ran = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let quit_ran = quit_ran.clone();
+                async move { quit_ran.set(true) }
+            })
+            .detach();
+        while !quit_ran.get() {
+            anyhow::ensure!(platform.inner.dispatch_next_message(), "quit too early");
+        }
+        anyhow::ensure!(take_quit(), "quitting didn't post WM_QUIT");
+
+        // Gives the message loop something to return with, even if it has lost the quit.
+        // SAFETY: The message targets this thread's live platform window and carries no payload.
+        unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }?;
+        anyhow::ensure!(platform.inner.dispatch_next_message(), "quit too early");
+        anyhow::ensure!(take_quit(), "the message loop lost the quit");
+        Ok(())
+    }
+
     #[test]
     fn dropping_the_platform_drops_pending_foreground_tasks_that_hold_it() -> anyhow::Result<()> {
         use std::rc::Rc;
@@ -2197,7 +2253,7 @@ mod tests {
 
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
+        use std::{cell::RefCell, future::poll_fn, rc::Rc, task::Poll};
 
         use anyhow::Context as _;
         use gpui::{AppContext, Application, Empty, WindowOptions};
@@ -2207,12 +2263,14 @@ mod tests {
 
         enum QuitScenario {
             OpenWindow,
+            OpenWindowAndBusyTask,
             ClosingWindowWithDialog,
         }
 
         let _desktop = WindowsPlatform::lock_desktop_for_test();
         for scenario in [
             QuitScenario::OpenWindow,
+            QuitScenario::OpenWindowAndBusyTask,
             QuitScenario::ClosingWindowWithDialog,
         ] {
             let platform = Rc::new(WindowsPlatform::for_window_tests()?);
@@ -2241,6 +2299,15 @@ mod tests {
                             anyhow::ensure!(vsync.contains(hwnd), "window missing from vsync");
                             let dialog = match scenario {
                                 QuitScenario::OpenWindow => None,
+                                QuitScenario::OpenWindowAndBusyTask => {
+                                    cx.foreground_executor()
+                                        .spawn(poll_fn(|cx| {
+                                            cx.waker().wake_by_ref();
+                                            Poll::<()>::Pending
+                                        }))
+                                        .detach();
+                                    None
+                                }
                                 QuitScenario::ClosingWindowWithDialog => {
                                     let dialog =
                                         hold_dialog_until_quit(inner.dialog_owner.clone(), cx)
